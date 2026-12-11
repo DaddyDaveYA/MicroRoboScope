@@ -45,6 +45,12 @@ from serial.tools import list_ports
 os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"
 os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = "hide"
 import pygame
+
+# z tracking: the z code (defocus_z) ships with this branch in ztracking/, so no install is needed
+Z_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ztracking")
+if Z_DIR not in sys.path:
+    sys.path.insert(0, Z_DIR)
+Z_HELP = "see ztracking/README.md (z needs torch, scipy and pandas in this Python)"
 try:
     import EasyPySpin
 except Exception:
@@ -1347,8 +1353,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._blur_shown_t = now
 
     def load_z_calibration(self):
-        """Load a defocus_z calibration (folder models/calib/<name> in defocus-tracking, made with
-        calibrate.py) and start the background z worker. Robot z then shows on the Blur LCD and goes into the
+        """Load a z calibration (a calib_<size>um_plus / _minus folder made by Calibrate z) and start the background z worker. Robot z then shows on the Blur LCD and goes into the
         Excel "Z" column. Clicking again while z is on offers to turn it off."""
         if self.z_worker is not None:
             ans = QtWidgets.QMessageBox.question(self, "z tracking", "Turn z off?\n(No = load a different calibration)")
@@ -1364,9 +1369,9 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             from defocus_z import ZEstimator, ZWorker
         except Exception as e:
-            self.tbprint("z unavailable: install defocus_z into this Python (pip install -e <defocus-tracking>): {!r}".format(e))
+            self.tbprint("z unavailable ({!r}): {}".format(e, Z_HELP))
             return
-        folder = QFileDialog.getExistingDirectory(self, "z calibration folder (defocus-tracking/models/calib/<name>)")
+        folder = QFileDialog.getExistingDirectory(self, "z calibration folder (calib_<size>um_plus)")
         if not folder:
             return
         folder = folder.rstrip("/\\")
@@ -1426,7 +1431,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             from defocus_z.calibration import sides_available
         except Exception as e:
-            self.tbprint("z unavailable: install defocus_z into this Python (pip install -e <defocus-tracking>): {!r}".format(e))
+            self.tbprint("z unavailable ({!r}): {}".format(e, Z_HELP))
             return
         today = os.path.join(self.new_dir_path, "z_calibration", datetime.now().strftime("%Y-%m-%d"))
         folder = QFileDialog.getExistingDirectory(self, "Folder with the z frames (zero, z_plus_10, ...)",
@@ -1449,6 +1454,7 @@ class MainWindow(QtWidgets.QMainWindow):
         proc.setProcessChannelMode(QtCore.QProcess.MergedChannels)
         env = QtCore.QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONIOENCODING", "utf-8")              # else Windows prints "µm" in its code page
+        env.insert("PYTHONPATH", Z_DIR + os.pathsep + env.value("PYTHONPATH", ""))   # bundled defocus_z
         proc.setProcessEnvironment(env)
         proc.readyReadStandardOutput.connect(lambda: self._z_calib_output(proc))
         proc.finished.connect(lambda code, status: self._z_calib_done(proc, code, out, sides))

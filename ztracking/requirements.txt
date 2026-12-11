@@ -1,0 +1,27 @@
+# Everything the tracker + z needs on Windows, Python 3.10-3.12 (tested: 3.10 on the lab PC, 3.12 on a laptop).
+# Use this instead of the repo's requirements.txt, which was frozen on a Mac (PyQt5-Qt5==5.15.17 has no Windows
+# build) and misses pyqtgraph and stable_baselines3.
+#
+# 1. torch first, from the PyTorch index (GPU build; leave out --index-url for CPU only, calibration is then slow):
+#      <venv>\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu126
+# 2. then the rest:
+#      <venv>\Scripts\python.exe -m pip install -r ztracking\requirements.txt
+# 3. FLIR camera: PySpin is not on PyPI, see docs\SETUP.md.
+numpy
+scipy
+pandas
+opencv-python
+PyQt5
+pyqtgraph
+matplotlib
+openpyxl
+pyserial
+pySerialTransfer
+pygame
+scikit-learn
+joblib
+imageio
+gymnasium
+stable_baselines3
+gurobipy
+EasyPySpin

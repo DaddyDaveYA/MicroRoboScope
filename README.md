@@ -1,5 +1,9 @@
 THIS IS A RESEARCH PROTOTYPE
 
+> **Branch `z-tracking`: this version also measures z** (how far each robot is above or below focus) from the
+> brightfield image. Start the tracker with `ztracking\start_tracker.bat`. Everything about z (install, how to use
+> it, how it works) is in [ztracking/README.md](ztracking/README.md).
+
 # Magnetoacoustic Microrobotic Manipulation System
 This system is a magnetic and acoustic microrobotic manipulation device. Its intention is to be a user friendly, low-cost, and portable micro-robotic
 experimentation platform. It contains an embedded single board computer, a microscope, power supplies, power
