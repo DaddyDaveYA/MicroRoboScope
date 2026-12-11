@@ -63,6 +63,8 @@ class VideoThread(QThread):
         self.exposure = 30000
         self.objective = 10
         self.memory = 15  
+        self.z_max_age_s = 2.0  # z older than this shows as NaN (robot lost by the z finder)
+        self.last_raw_frame = None  # newest camera frame before any display changes ("Save z frame")
      
 
         if video != 0:
@@ -233,6 +235,7 @@ class VideoThread(QThread):
                         bot.add_crop(new_crop)
                         bot.add_area(area)
                         bot.add_blur(blur)
+                        bot.add_z(*self.latest_z(bot))
                         bot.set_avg_area(np.mean(bot.area_list))
             
         
@@ -379,6 +382,22 @@ class VideoThread(QThread):
 
 
 
+    def latest_z(self, bot):
+        """(z, frame z was measured on) for a robot from the background z worker (defocus_z), or NaN when no
+        z calibration is loaded, z hasn't been computed yet, or the last value is stale."""
+        worker = getattr(self.parent, "z_worker", None)
+        r = worker.latest(bot.uid) if worker is not None else None
+        if r is None or r["age_s"] > self.z_max_age_s or r["z"] != r["z"]:
+            return float("nan"), None
+        return r["z_smooth"], r["frame"]
+
+    def submit_z(self, frame):
+        """Hand the newest raw frame + robot positions to the z worker (returns immediately; it drops
+        frames it can't keep up with)."""
+        worker = getattr(self.parent, "z_worker", None)
+        if worker is not None and len(self.robot_list) > 0:
+            worker.submit(frame, {bot.uid: tuple(bot.position_list[-1]) for bot in self.robot_list}, self.framenum)
+
     def display_hud(self, frame):
         display_frame = frame.copy()
         if self.parent.ui.toggledisplayvisualscheckbox.isChecked():
@@ -486,9 +505,12 @@ class VideoThread(QThread):
                     self.pixel2um =   3.45 / self.objective
                     
 
+                self.last_raw_frame = frame
+
                 #step 1 track robot
                 robot_mask = self.find_robot_mask(frame)
                 robotcroppedmask, recorded_cropped_frame = self.track_robot(frame, robot_mask) 
+                self.submit_z(frame)  # z (defocus_z) runs in a background thread
                 
                 #step 2: track cell            
                 cell_mask = self.find_cell_mask(frame)

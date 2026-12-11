@@ -73,6 +73,7 @@ def eventFilter(self, object, event):
                         robot.add_crop([x_1, y_1, w, h])
                         robot.add_area(0)
                         robot.add_blur(0)
+                        robot.add_z(float("nan"))
                         robot.crop_length = robot_crop_length_in_pixels
                         self.tracker.robot_list.append(robot)
                     
@@ -109,6 +110,8 @@ def eventFilter(self, object, event):
 
                 # Middle click: Clear all tracked objects
                 if event.buttons() == QtCore.Qt.MiddleButton: 
+                    if self.z_worker is not None:
+                        self.z_worker.forget_all()
                     del self.tracker.robot_list[:]
                     del self.tracker.cell_list[:]
                     del self.magnetic_field_list[:]

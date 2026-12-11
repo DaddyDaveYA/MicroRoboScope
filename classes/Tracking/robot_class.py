@@ -1,5 +1,10 @@
 
 from typing import List, Tuple, Union
+import itertools
+
+_robot_ids = itertools.count(1)
+
+
 class Robot:
     """
     Robot class to store and ID all new robots currently being tracked.
@@ -9,10 +14,13 @@ class Robot:
     """
 
     def __init__(self):
+        self.uid = next(_robot_ids)  # stable id (robots get deleted from robot_list by index); used for z
         self.velocity_list = []  # stores bot velocities per frame
         self.acceleration_list = [] # stores bot acceleration per frame
         self.position_list = []  # stores bot positions per frame
         self.blur_list = []  # stores calculated blur values per frame (AKA z-value)
+        self.z_list = []  # z from defocus (defocus_z), focus-knob units; NaN when no z calibration / not found
+        self.z_frame_list = []  # frame each z was measured on (z runs in the background, lags a few frames)
         self.frame_list = []  # unused? stores frames
         self.area_list = []  # stores the cropped areas
         self.cropped_frame = []  # cropped section of a frame representing the bot
@@ -27,6 +35,10 @@ class Robot:
 
     def add_blur(self, blur: float):
         self.blur_list.append(blur)
+
+    def add_z(self, z: float, z_frame=None):
+        self.z_list.append(z)
+        self.z_frame_list.append(z_frame)
 
     def add_velocity(self, velocity):
         self.velocity_list.append(velocity)
@@ -74,6 +86,8 @@ class Robot:
             "Cropped Frame Dim": self.cropped_frame,
             "Area": self.area_list,
             "Blur": self.blur_list,
+            "Z": self.z_list,
+            "Z Frame": self.z_frame_list,
             "Avg Area": self.avg_area,
             "Trajectory": self.trajectory,
         }

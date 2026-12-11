@@ -145,6 +145,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.videopath = 0
         self.cap = None
         self.tracker = None
+        self.z_worker = None  # defocus_z background worker, created by "Load z calib"
+        self.z_frame_name = "zero"
         self.arduino_handler = None
         self.populate_serial_ports() #populate the arduino port list and try to connect to arduino
         self.starttime = time.time()
@@ -305,6 +307,30 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.ui.cleartrackingbutton.clicked.connect(self.clear_tracking)
 
+        # z from defocus (defocus_z): load a calibration, save raw frames for calibrating through this camera path
+        self.zcalibbutton = QtWidgets.QPushButton("Load z calib", self.ui.dockWidgetContents)
+        self.zcalibbutton.setGeometry(QtCore.QRect(20, 965, 135, 22))
+        self.zframebutton = QtWidgets.QPushButton("Save z frame", self.ui.dockWidgetContents)
+        self.zframebutton.setGeometry(QtCore.QRect(165, 965, 135, 22))
+        # sphere size: typed in by the user (no default), needed to calibrate; "Calibrate z" runs the calibration
+        # on the saved z frames in its own process and loads the result
+        self.zsizebox = QtWidgets.QDoubleSpinBox(self.ui.dockWidgetContents)
+        self.zsizebox.setGeometry(QtCore.QRect(20, 992, 135, 22))
+        self.zsizebox.setRange(0, 2000)
+        self.zsizebox.setDecimals(1)
+        self.zsizebox.setSuffix(" um sphere")
+        self.zsizebox.setSpecialValueText("sphere size (um)")
+        self.zsizebox.setToolTip("Sphere diameter in um. Needed for Calibrate z.")
+        self.zcalibratebutton = QtWidgets.QPushButton("Calibrate z", self.ui.dockWidgetContents)
+        self.zcalibratebutton.setGeometry(QtCore.QRect(165, 992, 135, 22))
+        for b in (self.zcalibbutton, self.zframebutton, self.zcalibratebutton):
+            b.setStyleSheet(self.ui.resetdefaultbutton.styleSheet())
+        self.ui.dockWidget.setMinimumSize(QtCore.QSize(329, 1022))
+        self.zcalibbutton.clicked.connect(self.load_z_calibration)
+        self.zframebutton.clicked.connect(self.save_z_frame)
+        self.zcalibratebutton.clicked.connect(self.calibrate_z)
+        self.z_calib_proc = None
+
         self.excel_file_name = None
         self.excel_actions_df = None
         self.excel_actions_status = False
@@ -399,6 +425,8 @@ class MainWindow(QtWidgets.QMainWindow):
         Removes all tracking data including trajectories and magnetic field history.
         """
         if self.tracker is not None:
+            if self.z_worker is not None:
+                self.z_worker.forget_all()
             del self.tracker.robot_list[:]
             del self.tracker.cell_list[:]
             del self.magnetic_field_list[:]
@@ -730,6 +758,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                      bot.area_list[-1]* (self.tracker.pixel2um**2),
                                      int(bot.crop_length* self.tracker.pixel2um),
                                      self.tracker.pixel2um,
+                                     bot.z_list[-1] if bot.z_list and bot.z_list[-1] == bot.z_list[-1] else None,  # None, not NaN: NaN breaks the xlsx
+                                     bot.z_frame_list[-1] if bot.z_frame_list else None,
                                      [[x * self.tracker.pixel2um, y * self.tracker.pixel2um] for x, y in bot.trajectory]
                                     ]
             
@@ -782,7 +812,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 area = self.robots[-1][11]
                 robot_diameter = round(np.sqrt(4*area/np.pi),1)
                 self.ui.vellcdnum.display(int(self.robots[-1][6]))
-                self.ui.blurlcdnum.display(int(self.robots[-1][10]))
+                if self.z_worker is not None:
+                    z = self.robots[-1][14]
+                    self.ui.blurlcdnum.display("" if z is None else int(round(z)))
+                else:
+                    self.show_blur_smoothed(self.robots[-1][10])
                 self.ui.accellcdnum.display(int(self.robots[-1][9]))
                 self.ui.sizelcdnum.display(robot_diameter)
 
@@ -968,7 +1002,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.robot_params_sheets = []
         for i in range(len(self.robots)):
             robot_sheet = self.output_workbook.create_sheet(title= "Robot {}".format(i+1))
-            robot_sheet.append(["Frame", "Time(s)", "Pos X (um)", "Pos Y (um)", "Vel X (um/s)", "Vel Y (um/s)", "Vel Mag (um/s)", "Acc X (um/s2)", "Acc Y (um/s2)", "Acc Mag (um/s2)", "Blur", "Area (um^2)","Crop Length (um)", "pixel2um","Path X (um)", "Path Y (um)"])
+            robot_sheet.append(["Frame", "Time(s)", "Pos X (um)", "Pos Y (um)", "Vel X (um/s)", "Vel Y (um/s)", "Vel Mag (um/s)", "Acc X (um/s2)", "Acc Y (um/s2)", "Acc Mag (um/s2)", "Blur", "Area (um^2)","Crop Length (um)", "pixel2um", "Z (focus units)", "Z Frame", "Path X (um)", "Path Y (um)"])
             self.robot_params_sheets.append(robot_sheet)
         
         #create sheet for robot data
@@ -1006,8 +1040,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     for i in range(len((self.robot_params_sheets))):
                         for idx,(x,y) in enumerate(self.robots[i][-1]):
                            
-                            self.robot_params_sheets[i].cell(row=idx+2, column=15).value = x
-                            self.robot_params_sheets[i].cell(row=idx+2, column=16).value = y
+                            self.robot_params_sheets[i].cell(row=idx+2, column=17).value = x
+                            self.robot_params_sheets[i].cell(row=idx+2, column=18).value = y
                 except Exception:
                     pass
             
@@ -1296,6 +1330,177 @@ class MainWindow(QtWidgets.QMainWindow):
     
 
     
+    def show_blur_smoothed(self, blur, window_s=1.0, refresh_s=0.33):
+        """Blur LCD: median of the last `window_s` seconds, refreshed at most every `refresh_s` seconds, so the
+        sharpness peak can be read while focusing (the raw value jumps every frame). Excel keeps the raw value."""
+        import time
+        now = time.monotonic()
+        hist = getattr(self, "_blur_hist", None)
+        if hist is None:
+            hist = self._blur_hist = deque()
+            self._blur_shown_t = 0.0
+        hist.append((now, blur))
+        while hist and now - hist[0][0] > window_s:
+            hist.popleft()
+        if now - self._blur_shown_t >= refresh_s:
+            self.ui.blurlcdnum.display(int(np.median([b for _, b in hist])))
+            self._blur_shown_t = now
+
+    def load_z_calibration(self):
+        """Load a defocus_z calibration (folder models/calib/<name> in defocus-tracking, made with
+        calibrate.py) and start the background z worker. Robot z then shows on the Blur LCD and goes into the
+        Excel "Z" column. Clicking again while z is on offers to turn it off."""
+        if self.z_worker is not None:
+            ans = QtWidgets.QMessageBox.question(self, "z tracking", "Turn z off?\n(No = load a different calibration)")
+            if ans == QtWidgets.QMessageBox.Yes:
+                self.z_worker.stop()
+                self.z_worker = None
+                self.zcalibbutton.setText("Load z calib")
+                self.ui.robotblurlabel.setText("Blur:")
+                self.ui.robotblurunitslabel.setText("units")
+                self.ui.blurlcdnum.setDigitCount(3)
+                self.tbprint("z off")
+                return
+        try:
+            from defocus_z import ZEstimator, ZWorker
+        except Exception as e:
+            self.tbprint("z unavailable: install defocus_z into this Python (pip install -e <defocus-tracking>): {!r}".format(e))
+            return
+        folder = QFileDialog.getExistingDirectory(self, "z calibration folder (defocus-tracking/models/calib/<name>)")
+        if not folder:
+            return
+        folder = folder.rstrip("/\\")
+        minus = None
+        if folder.endswith("_plus") and os.path.isdir(folder[:-5] + "_minus"):
+            ans = QtWidgets.QMessageBox.question(self, "z calibration",
+                "Found the minus-side calibration too. Use two-sided z (above/below decided per sphere)?\n\n"
+                "Two-sided needs each robot to have been in place during calibration.\n"
+                "No = offset mode: robots must stay above focus.")
+            if ans == QtWidgets.QMessageBox.Yes:
+                minus = folder[:-5] + "_minus"
+        self.start_z(folder, minus)
+
+    def start_z(self, folder, minus=None):
+        """Load calibration `folder` (+ `minus` for two-sided) and (re)start the z worker."""
+        from defocus_z import ZEstimator, ZWorker
+        self.tbprint("Loading z calibration...")
+        QApplication.processEvents()
+        try:
+            est = ZEstimator(folder, minus, tta=False)
+        except Exception as e:
+            self.tbprint("Could not load z calibration: {!r}".format(e))
+            return
+        if self.z_worker is not None:
+            self.z_worker.stop()
+        self.z_worker = ZWorker(est).start()
+        name = os.path.basename(folder)
+        self.zcalibbutton.setText("z: " + name)
+        self.ui.robotblurlabel.setText("z:")
+        self.ui.robotblurunitslabel.setText("focus")
+        self.ui.blurlcdnum.setDigitCount(4)
+        d = float(est.meta["diameter_um"])
+        self.tbprint("z calibration {}: {:g} um spheres, {} on {}".format(name, d, est.mode, est.device))
+        typed = self.zsizebox.value()
+        if typed == 0:
+            self.zsizebox.setValue(d)
+        elif abs(typed - d) > 0.5:
+            QtWidgets.QMessageBox.warning(self, "z calibration",
+                "This calibration was made for {:g} um spheres, but the sphere size box says {:g} um.\n"
+                "z is only right for the size it was calibrated with.".format(d, typed))
+
+    def calibrate_z(self):
+        """Calibrate z from frames saved with "Save z frame" (zero + z_plus_N and/or z_minus_N), for the sphere
+        size typed in the size box. Runs defocus_z.calibration in its own process (minutes; the tracker keeps
+        running), prints its progress here, then loads the result. Click again while it runs to cancel."""
+        if self.z_calib_proc is not None:
+            ans = QtWidgets.QMessageBox.question(self, "Calibrate z", "A z calibration is running. Cancel it?")
+            if ans == QtWidgets.QMessageBox.Yes and self.z_calib_proc is not None:
+                self.z_calib_proc.kill()
+            return
+        size = self.zsizebox.value()
+        if size <= 0:
+            QtWidgets.QMessageBox.warning(self, "Calibrate z", "Type the sphere size (diameter, um) into the "
+                                          "sphere size box first.")
+            self.zsizebox.setFocus()
+            return
+        try:
+            from defocus_z.calibration import sides_available
+        except Exception as e:
+            self.tbprint("z unavailable: install defocus_z into this Python (pip install -e <defocus-tracking>): {!r}".format(e))
+            return
+        today = os.path.join(self.new_dir_path, "z_calibration", datetime.now().strftime("%Y-%m-%d"))
+        folder = QFileDialog.getExistingDirectory(self, "Folder with the z frames (zero, z_plus_10, ...)",
+                                                  today if os.path.isdir(today) else self.new_dir_path)
+        if not folder:
+            return
+        folder = os.path.normpath(folder)
+        sides = sides_available(folder)
+        if not sides:
+            QtWidgets.QMessageBox.warning(self, "Calibrate z", "That folder needs zero.tiff and at least 2 frames "
+                                          "on one side of focus (z_plus_10, z_plus_20, ... or z_minus_...).")
+            return
+        out = os.path.join(folder, "calib_{:g}um".format(size))
+        if any(os.path.exists(out + "_" + s) for s in sides):
+            ans = QtWidgets.QMessageBox.question(self, "Calibrate z", "{} already has a {:g} um calibration. "
+                                                 "Replace it?".format(os.path.basename(folder), size))
+            if ans != QtWidgets.QMessageBox.Yes:
+                return
+        proc = QtCore.QProcess(self)
+        proc.setProcessChannelMode(QtCore.QProcess.MergedChannels)
+        env = QtCore.QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONIOENCODING", "utf-8")              # else Windows prints "µm" in its code page
+        proc.setProcessEnvironment(env)
+        proc.readyReadStandardOutput.connect(lambda: self._z_calib_output(proc))
+        proc.finished.connect(lambda code, status: self._z_calib_done(proc, code, out, sides))
+        self.z_calib_proc = proc
+        self.zcalibratebutton.setText("Calibrating...")
+        self.tbprint("Calibrating z for {:g} um spheres ({} side) from {} ...".format(size, " + ".join(sides), folder))
+        proc.start(sys.executable, ["-u", "-c", "from defocus_z.calibration import main; main()",
+                                    folder, "--diameter", str(size),
+                                    "--out", out, "--side", "both" if len(sides) == 2 else sides[0]])
+
+    def _z_calib_output(self, proc):
+        for line in bytes(proc.readAllStandardOutput()).decode(errors="replace").splitlines():
+            if line.strip() and line.strip() != "DONE":
+                self.tbprint("  " + line.strip())
+
+    def _z_calib_done(self, proc, code, out, sides):
+        self._z_calib_output(proc)
+        self.z_calib_proc = None
+        self.zcalibratebutton.setText("Calibrate z")
+        if code != 0:
+            self.tbprint("z calibration failed or was cancelled (see above)")
+            return
+        self.tbprint("z calibration saved to {}_{}".format(out, "/_".join(sides)))
+        if sides == ["plus", "minus"]:
+            self.start_z(out + "_plus", out + "_minus")    # spheres were in place during calibration: two-sided
+        else:
+            self.start_z(out + "_" + sides[0])
+
+    def save_z_frame(self):
+        """Save the current raw camera frame as a TIFF (zero, z_plus_10, ...) for calibrate.py, so the
+        calibration sees exactly what the tracker sees."""
+        frame = getattr(self.tracker, "last_raw_frame", None) if self.tracker is not None else None
+        if frame is None:
+            self.tbprint("Start the camera first")
+            return
+        frame = frame.copy()
+        name, ok = QtWidgets.QInputDialog.getText(self, "Save z frame",
+            "Name (zero, z_plus_10, z_minus_20, ...):", text=self.z_frame_name)
+        name = name.strip()
+        if not ok or not name:
+            return
+        folder = os.path.join(self.new_dir_path, "z_calibration", datetime.now().strftime("%Y-%m-%d"))
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name + ".tiff")
+        if os.path.exists(path):
+            ans = QtWidgets.QMessageBox.question(self, "Save z frame", "{} exists. Overwrite?".format(name + ".tiff"))
+            if ans != QtWidgets.QMessageBox.Yes:
+                return
+        cv2.imwrite(path, frame)
+        self.z_frame_name = name
+        self.tbprint("Saved {}".format(path))
+
     def setFile(self):
         """
         Initialize video capture source.
@@ -1689,6 +1894,11 @@ class MainWindow(QtWidgets.QMainWindow):
         
         if self.tracker is not None:
             self.tracker.stop()
+        if self.z_worker is not None:
+            self.z_worker.stop()
+        if self.z_calib_proc is not None:
+            self.z_calib_proc.kill()
+            self.z_calib_proc.waitForFinished(3000)
         #self.recorder.stop()
         
         self.simulator.stop()
